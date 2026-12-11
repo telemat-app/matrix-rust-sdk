@@ -128,7 +128,14 @@ impl Builder {
                                     replacement,
                                     replacement_encryption_info.map(|e| &(**e)),
                                 ) {
-                                    Ok(_) => edit.clone(),
+                                    // The edit's content, at the time of the original: an
+                                    // edit, e.g. a bridge fixing up an old message, doesn't
+                                    // make the room more recent.
+                                    Ok(_) => {
+                                        let mut edit = edit.clone();
+                                        edit.timestamp = event.timestamp();
+                                        edit
+                                    }
                                     Err(e) => {
                                         debug!(
                                         "Skipping an edit of a latest event due to the replacement event being invalid: {e}"
@@ -825,11 +832,15 @@ fn filter_any_sync_state_event(
                     filter_continue()
                 }
 
-                // A member has joined one way or another.
+                // The current user joining is not news: the latest event stays the
+                // last message before it, as in Telegram. Joining an old chat would
+                // otherwise move it to the top of the room list with no preview.
                 MembershipChange::Joined
-                | MembershipChange::Invited
                 | MembershipChange::InvitationAccepted
-                | MembershipChange::KnockAccepted => {
+                | MembershipChange::KnockAccepted => filter_continue(),
+
+                // A member has been invited.
+                MembershipChange::Invited => {
                     // This member _is_ the current user, not someone else! This
                     // is a valid state event:
                     //
