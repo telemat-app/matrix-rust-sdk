@@ -1098,7 +1098,8 @@ impl Room {
     /// bridge, which back-pagination then brings in like any older events.
     /// Returns false when it couldn't be done, e.g. the start wasn't reached.
     pub async fn reopen_timeline_start(&self) -> Result<bool, ClientError> {
-        let Some(event_cache) = self.inner.client().event_cache() else {
+        let client = self.inner.client();
+        let Some(event_cache) = client.event_cache() else {
             return Ok(false);
         };
         let (room_cache, _drop_handles) =
