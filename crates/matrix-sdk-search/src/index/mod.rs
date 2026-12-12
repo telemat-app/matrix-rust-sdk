@@ -29,7 +29,8 @@ use tantivy::{
     collector::{Count, MultiCollector, TopDocs},
     directory::error::OpenDirectoryError,
     merge_policy::LogMergePolicy,
-    query::QueryParser,
+    query::{BooleanQuery, Occur, Query, QueryParser, RegexQuery},
+    tokenizer::TokenStream,
     schema::Value,
 };
 use tracing::{debug, error, warn};
@@ -171,6 +172,34 @@ impl fmt::Debug for RoomIndex {
 }
 
 impl RoomIndex {
+    /// A query like a messenger's search: every typed word must be in the
+    /// message, also inside a longer word, so that "прив" finds "привіт",
+    /// "work" finds "homework", and the start of a word finds its other forms
+    /// ("зустріч" finds "зустрічі"). None when nothing searchable was typed.
+    fn words_query(&self, query: &str) -> Option<Box<dyn Query>> {
+        let fields = self.schema.default_search_fields();
+        let field = *fields.first()?;
+        let mut analyzer = self.index.tokenizer_for_field(field).ok()?;
+        let mut stream = analyzer.token_stream(query);
+        let mut words = Vec::new();
+        while stream.advance() {
+            words.push(stream.token().text.clone());
+        }
+        if words.is_empty() {
+            return None;
+        }
+        let clauses = words
+            .iter()
+            .map(|word| {
+                let pattern = format!(".*{}.*", escape_regex(word));
+                RegexQuery::from_pattern(&pattern, field)
+                    .ok()
+                    .map(|query| (Occur::Must, Box::new(query) as Box<dyn Query>))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Box::new(BooleanQuery::new(clauses)))
+    }
+
     pub(crate) fn new_with(index: Index, schema: RoomMessageSchema, room_id: &RoomId) -> RoomIndex {
         let query_parser = QueryParser::for_index(&index, schema.default_search_fields());
         Self {
@@ -261,7 +290,10 @@ impl RoomIndex {
         max_number_of_results: usize,
         pagination_offset: Option<usize>,
     ) -> Result<SearchResult, IndexError> {
-        let query = self.query_parser.parse_query(query)?;
+        let query = match self.words_query(query) {
+            Some(query) => query,
+            None => self.query_parser.parse_query(query)?,
+        };
         let searcher = self.reader()?.searcher();
 
         let offset = pagination_offset.unwrap_or(0);
@@ -928,4 +960,16 @@ mod tests {
 
         Ok(())
     }
+}
+
+/// Escapes the characters that have a meaning in a regular expression.
+fn escape_regex(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~\"".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
