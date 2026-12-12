@@ -504,6 +504,16 @@ impl EventLinkedChunk {
         replaced_some
     }
 
+    /// Insert a gap (i.e. pagination token) before the first chunk.
+    pub fn insert_gap_at_start(&mut self, gap: Gap) -> Result<(), Error> {
+        let first = self.chunks.first_chunk();
+        if first.is_gap() {
+            return Ok(());
+        }
+        let position = Position::new(first.identifier(), 0);
+        self.chunks.insert_gap_at(gap, position)
+    }
+
     /// Return the first chunk as a gap, if it's one.
     pub fn first_chunk_as_gap(&self) -> Option<(ChunkIdentifier, Gap)> {
         self.chunks().next().and_then(|chunk| {
