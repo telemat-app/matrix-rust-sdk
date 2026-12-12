@@ -1083,6 +1083,16 @@ impl Room {
         Ok(self.inner.load_composer_draft(thread_root.as_deref()).await?.map(Into::into))
     }
 
+    /// Forget the room's events cached on this device, so that its timeline
+    /// loads them from the server again: for history that was added before the
+    /// oldest event, e.g. by a bridge.
+    pub async fn clear_event_cache(&self) -> Result<(), ClientError> {
+        if let Some(event_cache) = self.inner.client().event_cache() {
+            event_cache.clear_room(self.inner.room_id()).await.map_err(ClientError::from_err)?;
+        }
+        Ok(())
+    }
+
     /// Remove the `ComposerDraft` stored in the state store for this room.
     pub async fn clear_composer_draft(
         &self,
