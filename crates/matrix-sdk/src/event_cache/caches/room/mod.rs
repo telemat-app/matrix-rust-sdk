@@ -21,7 +21,8 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 use eyeball::SharedObservable;
 use matrix_sdk_base::{
     deserialized_responses::{AmbiguityChange, ThreadSummary},
-    event_cache::Event,
+    event_cache::{Event, Gap},
+    linked_chunk::LinkedChunkId,
     sync::Timeline,
 };
 use ruma::{
@@ -121,6 +122,32 @@ impl RoomEventCache {
     /// Get the weak room of this [`RoomEventCache`].
     pub(super) fn weak_room(&self) -> &WeakRoom {
         &self.inner.weak_room
+    }
+
+    /// Make the start of the room paginable again, with a pagination `token`
+    /// for what's before its first event: for history that was added before
+    /// it, e.g. by a bridge. Only done when the first event in memory is the
+    /// room's first one, i.e. the start of the room was reached; returns
+    /// whether it was done.
+    pub async fn reopen_start(&self, token: String) -> Result<bool> {
+        let mut state = self.inner.state.write().await?;
+        let first_chunk = state.room_linked_chunk().first_chunk();
+        if first_chunk.is_gap() {
+            return Ok(false);
+        }
+        let first_chunk_id = first_chunk.identifier();
+        let room_id = state.state.room_id.clone();
+        if state.store.load_previous_chunk(LinkedChunkId::Room(&room_id), first_chunk_id).await?.is_some() {
+            return Ok(false);
+        }
+        if let Err(err) = state.room_linked_chunk_mut().insert_gap_at_start(Gap { token }) {
+            warn!("couldn't insert a gap at the start of the room: {err}");
+            return Ok(false);
+        }
+        state.propagate_changes().await?;
+        drop(state);
+        self.inner.shared_pagination_status.set(SharedPaginationStatus::Idle { hit_timeline_start: false });
+        Ok(true)
     }
 
     /// Read all current events.

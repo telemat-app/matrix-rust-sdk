@@ -1093,6 +1093,28 @@ impl Room {
         Ok(())
     }
 
+    /// Make the start of the room's timeline paginable again, once it was
+    /// reached: for history that was added before its first event, e.g. by a
+    /// bridge, which back-pagination then brings in like any older events.
+    /// Returns false when it couldn't be done, e.g. the start wasn't reached.
+    pub async fn reopen_timeline_start(&self) -> Result<bool, ClientError> {
+        let Some(event_cache) = self.inner.client().event_cache() else {
+            return Ok(false);
+        };
+        let (room_cache, _drop_handles) =
+            event_cache.room(self.inner.room_id()).await.map_err(ClientError::from_err)?;
+        let events = room_cache.events().await.map_err(ClientError::from_err)?;
+        let Some(first_event_id) = events.iter().find_map(|event| event.event_id()) else {
+            return Ok(false);
+        };
+        let context =
+            self.inner.event_with_context(&first_event_id, false, ruma::uint!(0), None).await?;
+        let Some(token) = context.prev_batch_token else {
+            return Ok(false);
+        };
+        Ok(room_cache.reopen_start(token).await.map_err(ClientError::from_err)?)
+    }
+
     /// Remove the `ComposerDraft` stored in the state store for this room.
     pub async fn clear_composer_draft(
         &self,
