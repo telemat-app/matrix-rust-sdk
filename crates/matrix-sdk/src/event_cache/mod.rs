@@ -601,6 +601,14 @@ impl EventCache {
         self.inner.clear_all_rooms().await
     }
 
+    /// Clear a single room's events, keeping its live observers, which then
+    /// load the room again from the server: for history that was added
+    /// before the oldest event, e.g. by a bridge.
+    pub async fn clear_room(&self, room_id: &RoomId) -> Result<()> {
+        let caches_for_all_rooms = self.inner.by_room.write().await;
+        self.inner.state.clear_and_reload(&caches_for_all_rooms, Some(room_id)).await
+    }
+
     /// Subscribe to room _generic_ updates.
     ///
     /// If one wants to listen what has changed in a specific room for example,
