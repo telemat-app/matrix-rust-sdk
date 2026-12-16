@@ -1093,6 +1093,27 @@ impl Room {
         Ok(())
     }
 
+    /// The room's events of one type that the event cache has in memory (the
+    /// recent ones), decrypted, as their raw JSON, oldest first: also of event
+    /// types the timeline doesn't show, e.g. Telemat's call transcripts.
+    pub async fn cached_events_json(&self, event_type: String) -> Result<Vec<String>, ClientError> {
+        let client = self.inner.client();
+        let Some(event_cache) = client.event_cache() else {
+            return Ok(Vec::new());
+        };
+        let (room_cache, _drop_handles) =
+            event_cache.room(self.inner.room_id()).await.map_err(ClientError::from_err)?;
+        let events = room_cache.events().await.map_err(ClientError::from_err)?;
+        Ok(events
+            .into_iter()
+            .filter_map(|event| {
+                let raw = event.raw();
+                let kind = raw.get_field::<String>("type").ok().flatten()?;
+                (kind == event_type).then(|| raw.json().get().to_owned())
+            })
+            .collect())
+    }
+
     /// Make the start of the room's timeline paginable again, once it was
     /// reached: for history that was added before its first event, e.g. by a
     /// bridge, which back-pagination then brings in like any older events.
