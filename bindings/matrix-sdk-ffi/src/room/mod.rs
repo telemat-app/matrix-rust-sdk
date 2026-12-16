@@ -1561,6 +1561,22 @@ impl Room {
                 .collect::<Result<Vec<_>, _>>()?,
         })
     }
+
+    /// The events related to `event_id` (fetched from the homeserver and
+    /// decrypted), as their raw JSON: unlike
+    /// [`Room::load_or_fetch_event_with_relations`] this keeps the content of
+    /// custom event types, e.g. a transcript of a voice message.
+    pub async fn related_events_json(
+        &self,
+        event_id: String,
+        relation_filter: Option<Vec<RelationType>>,
+    ) -> Result<Vec<String>, ClientError> {
+        let event_id = EventId::parse(event_id)?;
+        let filter = relation_filter.map(|filter| filter.into_iter().map(Into::into).collect());
+        let (_, related_events) =
+            self.inner.load_or_fetch_event_with_relations(&event_id, filter, None).await?;
+        Ok(related_events.into_iter().map(|event| event.kind.into_raw().json().get().to_owned()).collect())
+    }
 }
 
 #[cfg(feature = "unstable-msc4536")]
