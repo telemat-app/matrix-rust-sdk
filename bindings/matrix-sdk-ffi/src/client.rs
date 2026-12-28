@@ -134,12 +134,12 @@ use ruma::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue as RawJsonValue};
 use tokio::sync::{RwLock, broadcast::error::RecvError};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 use url::Url;
 
 use super::{
     room::{RequestConfigOverride, Room, room_info::RoomInfo},
-    session_verification::SessionVerificationController,
+    session_verification::{PendingIncomingRequests, SessionVerificationController},
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::http_client::HttpClient;
@@ -510,6 +510,9 @@ pub struct Client {
     session_verification_controller:
         Arc<tokio::sync::RwLock<Option<SessionVerificationController>>>,
 
+    /// The verification requests which came before somebody could be told.
+    pending_verification_requests: PendingIncomingRequests,
+
     /// The path to the directory where the state store and the crypto store are
     /// located, if the `Client` instance has been built with a store (either
     /// SQLite or IndexedDB).
@@ -539,18 +542,29 @@ impl Client {
         // holds on to the SDK client too: they must only hold a weak
         // reference to the controller, or the SDK client would never be
         // dropped.
+        let pending_verification_requests = PendingIncomingRequests::default();
         let controller = Arc::downgrade(&session_verification_controller);
+        let pending = pending_verification_requests.clone();
         sdk_client.add_event_handler(
             move |event: ToDeviceKeyVerificationRequestEvent| async move {
                 let Some(controller) = controller.upgrade() else { return };
 
-                if let Some(session_verification_controller) = &*controller.read().await {
+                // Held until the request is stored, so that the controller can't be created
+                // and miss it in between.
+                let controller = controller.read().await;
+                if let Some(session_verification_controller) = &*controller {
                     session_verification_controller
                         .process_incoming_verification_request(
                             &event.sender,
                             event.content.transaction_id,
                         )
                         .await;
+                } else {
+                    info!("Keeping a verification request until there is a controller");
+                    pending
+                        .lock()
+                        .unwrap()
+                        .push((event.sender, event.content.transaction_id.to_string()));
                 }
             },
         );
@@ -575,6 +589,7 @@ impl Client {
             delegate_data: OnceLock::new(),
             utd_hook_manager: OnceLock::new(),
             session_verification_controller,
+            pending_verification_requests,
             store_path,
             cache_path,
             content_scanner: Default::default(),
@@ -1752,6 +1767,7 @@ impl Client {
             self.inner.encryption(),
             user_identity,
             self.inner.account(),
+            self.pending_verification_requests.clone(),
         );
 
         *self.session_verification_controller.write().await =

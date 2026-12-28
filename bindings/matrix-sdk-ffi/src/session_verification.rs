@@ -12,7 +12,7 @@
 // See the License for that specific language governing permissions and
 // limitations under the License.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use futures_util::StreamExt;
 use matrix_sdk::{
@@ -28,8 +28,8 @@ use matrix_sdk::{
     ruma::events::key::verification::VerificationMethod,
 };
 use matrix_sdk_common::{SendOutsideWasm, SyncOutsideWasm};
-use ruma::UserId;
-use tracing::{error, warn};
+use ruma::{OwnedUserId, UserId};
+use tracing::{error, info, warn};
 
 use crate::{
     client::UserProfile, error::ClientError, runtime::get_runtime_handle, utils::Timestamp,
@@ -99,6 +99,11 @@ pub trait SessionVerificationControllerDelegate: SyncOutsideWasm + SendOutsideWa
     fn did_finish(&self);
 }
 
+/// The sender and flow ID of the incoming requests nobody was there to be told
+/// about yet: they came before the controller or its delegate existed, e.g.
+/// with the first sync after the app was opened.
+pub(crate) type PendingIncomingRequests = Arc<Mutex<Vec<(OwnedUserId, String)>>>;
+
 pub type Delegate = Arc<RwLock<Option<Arc<dyn SessionVerificationControllerDelegate>>>>;
 
 #[derive(Clone, uniffi::Object)]
@@ -111,12 +116,71 @@ pub struct SessionVerificationController {
     sas_verification: Arc<RwLock<Option<SasVerification>>>,
     request_cancel_info: Arc<RwLock<Option<SessionVerificationCancelInfo>>>,
     sas_cancel_info: Arc<RwLock<Option<SessionVerificationCancelInfo>>>,
+    pending_incoming_requests: PendingIncomingRequests,
 }
 
 #[matrix_sdk_ffi_macros::export]
 impl SessionVerificationController {
     pub fn set_delegate(&self, delegate: Option<Box<dyn SessionVerificationControllerDelegate>>) {
+        let has_delegate = delegate.is_some();
         *self.delegate.write().unwrap() = delegate.map(Arc::from);
+
+        if has_delegate {
+            let pending = std::mem::take(&mut *self.pending_incoming_requests.lock().unwrap());
+            if !pending.is_empty() {
+                info!("Processing {} verification request(s) received earlier", pending.len());
+                let controller = self.clone();
+                get_runtime_handle().spawn(async move {
+                    for (sender, flow_id) in pending {
+                        controller.process_incoming_verification_request(&sender, flow_id).await;
+                    }
+                });
+            }
+        }
+    }
+
+    /// The ID of the verification flow which is the active one, if any.
+    pub fn ongoing_flow_id(&self) -> Option<String> {
+        self.verification_request.read().unwrap().as_ref().map(|r| r.flow_id().to_owned())
+    }
+
+    /// The name of this device, as the other devices of the user see it.
+    pub async fn own_device_display_name(&self) -> Option<String> {
+        let device = self.encryption.get_own_device().await.ok().flatten()?;
+        device.display_name().map(ToOwned::to_owned)
+    }
+
+    /// Replace the request to verify the current device with a new one, for
+    /// when no other device has shown it. The delegate isn't told about the
+    /// cancellation of the old one.
+    ///
+    /// Returns whether a new request was sent: it isn't if the old one was
+    /// answered in the meantime.
+    pub async fn resend_device_verification_request(&self) -> Result<bool, ClientError> {
+        let old_request = {
+            let mut request = self.verification_request.write().unwrap();
+            match &*request {
+                Some(r)
+                    if r.we_started()
+                        && matches!(
+                            r.state(),
+                            VerificationRequestState::Created { .. }
+                                | VerificationRequestState::Requested { .. }
+                        ) =>
+                {
+                    request.take()
+                }
+                _ => None,
+            }
+        };
+
+        let Some(old_request) = old_request else { return Ok(false) };
+
+        // Two requests at once would make the other devices cancel both.
+        old_request.cancel().await?;
+        self.request_device_verification().await?;
+
+        Ok(true)
     }
 
     /// Set this particular request as the currently active one and register for
@@ -137,7 +201,17 @@ impl SessionVerificationController {
             .await
             .ok_or(ClientError::from_str("Unknown session verification request", None))?;
 
-        self.set_ongoing_verification_request(verification_request)
+        let is_over = verification_request.is_cancelled() || verification_request.is_done();
+
+        self.set_ongoing_verification_request(verification_request)?;
+
+        // It can have ended before it could be shown, in which case it won't change anymore.
+        if is_over && let Some(delegate) = Self::current_delegate(&self.delegate) {
+            info!("The acknowledged verification request is already over");
+            delegate.did_cancel();
+        }
+
+        Ok(())
     }
 
     /// Accept the previously acknowledged verification request
@@ -273,6 +347,7 @@ impl SessionVerificationController {
         encryption: Encryption,
         user_identity: UserIdentity,
         account: Account,
+        pending_incoming_requests: PendingIncomingRequests,
     ) -> Self {
         SessionVerificationController {
             encryption,
@@ -283,6 +358,7 @@ impl SessionVerificationController {
             sas_verification: Arc::new(RwLock::new(None)),
             request_cancel_info: Arc::new(RwLock::new(None)),
             sas_cancel_info: Arc::new(RwLock::new(None)),
+            pending_incoming_requests,
         }
     }
 
@@ -294,6 +370,17 @@ impl SessionVerificationController {
         sender: &UserId,
         flow_id: impl AsRef<str>,
     ) {
+        {
+            // The delegate is checked under the lock, so that `set_delegate` can't miss
+            // the request.
+            let mut pending = self.pending_incoming_requests.lock().unwrap();
+            if self.delegate.read().unwrap().is_none() {
+                info!("Keeping a verification request until there is a delegate");
+                pending.push((sender.to_owned(), flow_id.as_ref().to_owned()));
+                return;
+            }
+        }
+
         let cross_signing_status = self.encryption.cross_signing_status().await;
 
         if sender != self.user_identity.user_id() {
@@ -336,9 +423,19 @@ impl SessionVerificationController {
             return;
         };
 
-        let Ok(sender_profile) = UserProfile::fetch(&self.account, sender).await else {
-            error!("Failed fetching user profile for verification request");
-            return;
+        // The profile is only for display: a request isn't dropped for the lack of it.
+        let sender_profile = match UserProfile::fetch(&self.account, sender).await {
+            Ok(profile) => profile,
+            Err(error) => {
+                warn!("Failed fetching user profile for verification request: {error}");
+                UserProfile {
+                    user_id: sender.to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    status: None,
+                    call: None,
+                }
+            }
         };
 
         if let Some(delegate) = Self::current_delegate(&self.delegate) {
@@ -368,6 +465,7 @@ impl SessionVerificationController {
 
         get_runtime_handle().spawn(Self::listen_to_verification_request_changes(
             verification_request,
+            self.verification_request.clone(),
             self.sas_verification.clone(),
             self.delegate.clone(),
             self.request_cancel_info.clone(),
@@ -389,6 +487,7 @@ impl SessionVerificationController {
 
     async fn listen_to_verification_request_changes(
         verification_request: VerificationRequest,
+        ongoing_verification_request: Arc<RwLock<Option<VerificationRequest>>>,
         sas_verification: Arc<RwLock<Option<SasVerification>>>,
         delegate: Delegate,
         request_cancel_info: Arc<RwLock<Option<SessionVerificationCancelInfo>>>,
@@ -429,6 +528,16 @@ impl SessionVerificationController {
                     }
                 }
                 VerificationRequestState::Cancelled(cancel_info) => {
+                    // Replaced by a new request, see `resend_device_verification_request`.
+                    if ongoing_verification_request
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .is_none_or(|r| r.flow_id() != verification_request.flow_id())
+                    {
+                        break;
+                    }
+
                     let info = SessionVerificationCancelInfo::from(cancel_info);
                     warn!(
                         "Verification request cancelled: code={}, reason={}, by_us={}",
