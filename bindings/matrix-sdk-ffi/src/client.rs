@@ -104,7 +104,7 @@ use ruma::{
         error::ErrorKind,
     },
     events::{
-        AnyMessageLikeEventContent, AnySyncTimelineEvent, AnyToDeviceEventContent,
+        AnyGlobalAccountDataEvent, AnyMessageLikeEventContent, AnySyncTimelineEvent, AnyToDeviceEventContent,
         GlobalAccountDataEvent as RumaGlobalAccountDataEvent,
         RoomAccountDataEvent as RumaRoomAccountDataEvent, RoomAccountDataEventType,
         ToDeviceEventType,
@@ -298,6 +298,13 @@ pub trait SendQueueRoomErrorListener: SyncOutsideWasm + SendOutsideWasm {
 pub trait AccountDataListener: SyncOutsideWasm + SendOutsideWasm {
     /// Called when a global account data event has changed.
     fn on_change(&self, event: AccountDataEvent);
+}
+
+/// A listener for changes of a global account data event of any type.
+#[matrix_sdk_ffi_macros::export(callback_interface)]
+pub trait RawAccountDataListener: SyncOutsideWasm + SendOutsideWasm {
+    /// Called with the event's new content as JSON.
+    fn on_change(&self, content: String);
 }
 
 /// A listener for duplicate key upload errors triggered by requests to
@@ -1167,6 +1174,36 @@ impl Client {
                 })
             }
         }
+    }
+
+    /// Subscribe to updates of a global account data event of any type, also a
+    /// custom one, with its content as JSON.
+    ///
+    /// There is no initial replay: read the current one with
+    /// [`Self::account_data`].
+    pub fn observe_raw_account_data(
+        &self,
+        event_type: String,
+        listener: Box<dyn RawAccountDataListener>,
+    ) -> Arc<TaskHandle> {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let handle = self.inner.add_event_handler(move |event: Raw<AnyGlobalAccountDataEvent>| {
+            if event.get_field::<String>("type").ok().flatten().as_deref() == Some(&event_type)
+                && let Ok(Some(content)) = event.get_field::<Box<serde_json::value::RawValue>>("content")
+            {
+                let _ = sender.send(content.get().to_owned());
+            }
+            async {}
+        });
+        let guard = self.inner.event_handler_drop_guard(handle);
+
+        Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
+            // The handler goes with the task.
+            let _guard = guard;
+            while let Some(content) = receiver.recv().await {
+                listener.on_change(content);
+            }
+        })))
     }
 
     /// Subscribe to updates of room account data events.
