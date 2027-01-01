@@ -2858,12 +2858,69 @@ impl Room {
         send_progress: SharedObservable<TransmissionProgress>,
         store_in_cache: bool,
     ) -> Result<send_message_event::v3::Response> {
-        self.ensure_room_joined()?;
-
         let txn_id = config.txn_id.take();
         let extra_content = config.extra_content.take();
-        let mentions = config.mentions.take();
+        let content = self
+            .upload_attachment(filename, content_type, data, config, send_progress, store_in_cache)
+            .await?;
 
+        // With extra content, the event is sent raw so the custom fields can be
+        // included; fields of the media event itself take precedence over extra
+        // fields with the same name.
+        if let Some(extra_content) = extra_content.filter(|extra| !extra.is_empty()) {
+            let serde_json::Value::Object(mut object) = serde_json::to_value(&content)
+                .map_err(|error| Error::UnknownError(Box::new(error)))?
+            else {
+                unreachable!("a room message event content always serializes to a JSON object");
+            };
+            for (key, value) in extra_content {
+                match object.entry(key) {
+                    serde_json::map::Entry::Occupied(entry) => {
+                        warn!(
+                            key = entry.key(),
+                            "extra content field shadowed by the event's own field"
+                        );
+                    }
+                    serde_json::map::Entry::Vacant(entry) => {
+                        entry.insert(value);
+                    }
+                }
+            }
+
+            let event_type = content.event_type().to_string();
+            let mut fut = self.send_raw(&event_type, serde_json::Value::Object(object));
+            if let Some(txn_id) = &txn_id {
+                fut = fut.with_transaction_id(txn_id);
+            }
+            return fut.await.map(|result| result.response);
+        }
+
+        let mut fut = self.send(content);
+        if let Some(txn_id) = txn_id {
+            fut = fut.with_transaction_id(txn_id);
+        }
+
+        fut.await.map(|result| result.response)
+    }
+
+    /// Uploads an attachment, encrypted in encrypted rooms, and returns the
+    /// content of the message for it without sending it, e.g. to have the
+    /// homeserver send it later.
+    ///
+    /// The transaction ID and the extra content of the config are ignored.
+    #[instrument(skip_all)]
+    pub async fn upload_attachment(
+        &self,
+        filename: String,
+        content_type: &Mime,
+        data: Vec<u8>,
+        mut config: AttachmentConfig,
+        send_progress: SharedObservable<TransmissionProgress>,
+        store_in_cache: bool,
+    ) -> Result<RoomMessageEventContent> {
+        self.ensure_room_joined()?;
+
+        let mentions = config.mentions.take();
         let thumbnail = config.thumbnail.take();
 
         // If necessary, store caching data for the thumbnail ahead of time.
@@ -2937,58 +2994,19 @@ impl Room {
             }
         }
 
-        let content = self
-            .make_media_event(
-                Room::make_attachment_type(
-                    content_type,
-                    filename,
-                    media_source,
-                    config.caption,
-                    config.info,
-                    thumbnail,
-                ),
-                mentions,
-                config.reply,
-            )
-            .await?;
-
-        // With extra content, the event is sent raw so the custom fields can be
-        // included; fields of the media event itself take precedence over extra
-        // fields with the same name.
-        if let Some(extra_content) = extra_content.filter(|extra| !extra.is_empty()) {
-            let serde_json::Value::Object(mut object) = serde_json::to_value(&content)
-                .map_err(|error| Error::UnknownError(Box::new(error)))?
-            else {
-                unreachable!("a room message event content always serializes to a JSON object");
-            };
-            for (key, value) in extra_content {
-                match object.entry(key) {
-                    serde_json::map::Entry::Occupied(entry) => {
-                        warn!(
-                            key = entry.key(),
-                            "extra content field shadowed by the event's own field"
-                        );
-                    }
-                    serde_json::map::Entry::Vacant(entry) => {
-                        entry.insert(value);
-                    }
-                }
-            }
-
-            let event_type = content.event_type().to_string();
-            let mut fut = self.send_raw(&event_type, serde_json::Value::Object(object));
-            if let Some(txn_id) = &txn_id {
-                fut = fut.with_transaction_id(txn_id);
-            }
-            return fut.await.map(|result| result.response);
-        }
-
-        let mut fut = self.send(content);
-        if let Some(txn_id) = txn_id {
-            fut = fut.with_transaction_id(txn_id);
-        }
-
-        fut.await.map(|result| result.response)
+        self.make_media_event(
+            Room::make_attachment_type(
+                content_type,
+                filename,
+                media_source,
+                config.caption,
+                config.info,
+                thumbnail,
+            ),
+            mentions,
+            config.reply,
+        )
+        .await
     }
 
     /// Creates the inner [`MessageType`] for an already-uploaded media file

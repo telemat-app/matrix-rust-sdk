@@ -74,8 +74,9 @@ use crate::{
     },
     runtime::get_runtime_handle,
     timeline::{
-        AbstractProgress, LatestEventValue, ReceiptThread, ReceiptType, SendHandle, Timeline,
-        UploadSource, UserReceipt,
+        AbstractProgress, AttachmentKind, LatestEventValue, ReceiptThread, ReceiptType,
+        SendHandle, Timeline, UploadParameters, UploadSource, UserReceipt,
+        build_attachment_config,
         configuration::{TimelineConfiguration, TimelineFilter},
         threads::{ThreadListService, ThreadSubscription},
     },
@@ -1117,6 +1118,72 @@ impl Room {
                 (kind == event_type).then(|| raw.json().get().to_owned())
             })
             .collect())
+    }
+
+    /// Uploads an attachment, encrypted in encrypted rooms, and returns the
+    /// content of the message for it as JSON, without sending it: for
+    /// [`Room::send_delayed_event`]. `in_reply_to` and the extra content are
+    /// ignored.
+    pub async fn upload_attachment(
+        &self,
+        params: UploadParameters,
+        attachment: AttachmentKind,
+    ) -> Result<String, ClientError> {
+        let (source, mime_type, config) =
+            build_attachment_config(params, attachment).map_err(ClientError::from_err)?;
+        let (data, filename) = match source {
+            UploadSource::Data { bytes, filename } => (bytes, filename),
+            UploadSource::File { filename } => {
+                let path = PathBuf::from(filename);
+                let name = path
+                    .file_name()
+                    .context("The file has no name")?
+                    .to_string_lossy()
+                    .into_owned();
+                (fs::read(&path).context("Failed to read the file")?, name)
+            }
+        };
+        let config = matrix_sdk::attachment::AttachmentConfig {
+            info: config.info,
+            thumbnail: config.thumbnail,
+            caption: config.caption,
+            mentions: config.mentions,
+            ..Default::default()
+        };
+        let content = self
+            .inner
+            .upload_attachment(filename, &mime_type, data, config, Default::default(), true)
+            .await?;
+        Ok(serde_json::to_string(&content).map_err(matrix_sdk::Error::SerdeJson)?)
+    }
+
+    /// Decrypts the content of a message of the current user that isn't in the
+    /// room yet, as the homeserver lists the delayed events. Returns the
+    /// content as JSON, or `None` if this device doesn't have its key.
+    pub async fn decrypt_own_content(
+        &self,
+        encrypted_content: String,
+    ) -> Result<Option<String>, ClientError> {
+        let content: serde_json::Value =
+            serde_json::from_str(&encrypted_content).map_err(matrix_sdk::Error::SerdeJson)?;
+        let event = serde_json::json!({
+            "type": "m.room.encrypted",
+            "content": content,
+            "room_id": self.inner.room_id(),
+            "sender": self.inner.own_user_id(),
+            "event_id": "$delayed",
+            "origin_server_ts": ruma::MilliSecondsSinceUnixEpoch::now(),
+        });
+        let raw = ruma::serde::Raw::new(&event).map_err(matrix_sdk::Error::SerdeJson)?;
+        let decrypted = self.inner.decrypt_event(raw.cast_ref_unchecked(), None).await?;
+        if decrypted.encryption_info().is_none() {
+            return Ok(None);
+        }
+        Ok(decrypted
+            .raw()
+            .get_field::<Box<RawJsonValue>>("content")
+            .map_err(matrix_sdk::Error::SerdeJson)?
+            .map(|content| content.get().to_owned()))
     }
 
     /// Make the start of the room's timeline paginable again, once it was
