@@ -1240,6 +1240,23 @@ impl Encryption {
         Ok(())
     }
 
+    /// Export the private cross-signing keys and the backup key, if all of the
+    /// former are here.
+    ///
+    /// **Warning**: Whoever has them has access to all of the user's messages.
+    pub async fn export_secrets_bundle(
+        &self,
+    ) -> std::result::Result<SecretsBundle, matrix_sdk_base::crypto::store::SecretsBundleExportError>
+    {
+        let olm_machine = self.client.olm_machine().await;
+        let Some(olm_machine) = olm_machine.as_ref() else {
+            return Err(
+                matrix_sdk_base::crypto::store::SecretsBundleExportError::MissingCrossSigningKeys,
+            );
+        };
+        olm_machine.store().export_secrets_bundle().await
+    }
+
     pub(crate) async fn import_secrets_bundle_impl(
         &self,
         bundle: &SecretsBundle,

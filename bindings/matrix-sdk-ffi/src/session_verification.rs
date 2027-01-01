@@ -413,7 +413,16 @@ impl SessionVerificationController {
             }
         }
 
-        let Some(request) = self.encryption.get_verification_request(sender, flow_id).await else {
+        let mut request = self.encryption.get_verification_request(sender, flow_id.as_ref()).await;
+        if request.is_none() && sender == self.user_identity.user_id() {
+            // The device which asks is new: the request is handled once we know it.
+            info!("Looking up the device which asks to be verified");
+            if let Err(e) = self.encryption.request_user_identity(sender).await {
+                error!("Failed to look up our own devices: {e}");
+            }
+            request = self.encryption.get_verification_request(sender, flow_id.as_ref()).await;
+        }
+        let Some(request) = request else {
             error!("Failed retrieving verification request");
             return;
         };

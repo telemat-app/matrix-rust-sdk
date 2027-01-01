@@ -976,6 +976,33 @@ impl Encryption {
         }
     }
 
+    /// The secrets which make another device of the user a verified one, as
+    /// JSON: the private cross-signing keys and the backup key. Only for a
+    /// device the user trusts, so never unencrypted to anywhere.
+    pub async fn export_secrets(&self) -> Result<String, ClientError> {
+        let bundle = self.inner.export_secrets_bundle().await.map_err(ClientError::from_err)?;
+        serde_json::to_string(&bundle).map_err(ClientError::from_err)
+    }
+
+    /// Makes this device, which is in use already, a verified one with the
+    /// secrets another device gave with [`Encryption::export_secrets`].
+    pub async fn import_secrets(&self, secrets: String) -> Result<(), ClientError> {
+        let bundle: matrix_sdk_base::crypto::types::SecretsBundle =
+            serde_json::from_str(&secrets).map_err(ClientError::from_err)?;
+        self.inner.import_secrets_bundle(&bundle).await.map_err(ClientError::from_err)?;
+
+        // The device's keys are on the server already, without the signature.
+        if let Some(device) = self.inner.get_own_device().await.map_err(ClientError::from_err)?
+            && !device.is_cross_signed_by_owner()
+        {
+            device.verify().await.map_err(ClientError::from_err)?;
+            let user_id = device.user_id().to_owned();
+            self.inner.request_user_identity(&user_id).await.map_err(ClientError::from_err)?;
+        }
+
+        Ok(())
+    }
+
     /// This method will import all the private cross-signing keys and the
     /// private part of a backup key and its accompanying version into the
     /// store.

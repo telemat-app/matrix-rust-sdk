@@ -39,8 +39,11 @@ use crate::{
     DeviceData, OtherUserIdentityData,
     olm::{PrivateCrossSigningIdentity, StaticAccountData},
     store::{CryptoStoreError, CryptoStoreWrapper},
-    types::requests::{
-        OutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest,
+    types::{
+        events::ToDeviceEvents,
+        requests::{
+            OutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest,
+        },
     },
 };
 
@@ -49,7 +52,13 @@ pub struct VerificationMachine {
     pub(crate) store: VerificationStore,
     verifications: VerificationCache,
     requests: Arc<StdRwLock<HashMap<OwnedUserId, HashMap<String, VerificationRequest>>>>,
+    /// To-device requests of our own devices which we don't know yet, until the
+    /// next `/keys/query` response.
+    requests_from_unknown_devices: Arc<StdRwLock<Vec<ToDeviceEvents>>>,
 }
+
+/// How many requests from unknown devices are kept.
+const MAX_REQUESTS_FROM_UNKNOWN_DEVICES: usize = 10;
 
 impl VerificationMachine {
     pub(crate) fn new(
@@ -61,6 +70,7 @@ impl VerificationMachine {
             store: VerificationStore { account, private_identity: identity, inner: store },
             verifications: VerificationCache::new(),
             requests: Default::default(),
+            requests_from_unknown_devices: Default::default(),
         }
     }
 
@@ -311,6 +321,16 @@ impl VerificationMachine {
         Ok(())
     }
 
+    /// Handles the requests of our own devices which were unknown when they came:
+    /// to be called once the devices were queried.
+    pub(crate) async fn retry_requests_from_unknown_devices(&self) -> Result<(), CryptoStoreError> {
+        let kept = std::mem::take(&mut *self.requests_from_unknown_devices.write());
+        for event in &kept {
+            self.receive_any_event(event).await?;
+        }
+        Ok(())
+    }
+
     #[instrument(skip_all, fields(flow_id))]
     pub async fn receive_any_event(
         &self,
@@ -392,6 +412,21 @@ impl VerificationMachine {
                 let Some(device_data) =
                     self.store.get_device(event.sender(), r.from_device()).await?
                 else {
+                    // A device which was just signed in often asks before we know about it.
+                    if let AnyEvent::ToDevice(ToDeviceEvents::KeyVerificationRequest(e)) = &event
+                        && e.sender == self.store.account.user_id
+                    {
+                        info!("Keeping a verification request of a device we don't know yet");
+                        let mut kept = self.requests_from_unknown_devices.write();
+                        if kept.len() >= MAX_REQUESTS_FROM_UNKNOWN_DEVICES {
+                            kept.remove(0);
+                        }
+                        kept.push(ToDeviceEvents::KeyVerificationRequest(ToDeviceEvent::new(
+                            e.sender.clone(),
+                            e.content.clone(),
+                        )));
+                        return Ok(());
+                    }
                     warn!(
                         "Could not retrieve the device data for the incoming verification request, \
                          ignoring it"
@@ -576,9 +611,12 @@ mod tests {
 
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
-        MilliSecondsSinceUnixEpoch, TransactionId, UserId, event_id,
+        MilliSecondsSinceUnixEpoch, TransactionId, UserId, device_id, event_id,
         events::{
-            AnyMessageLikeEvent,
+            AnyMessageLikeEvent, ToDeviceEvent,
+            key::verification::{
+                VerificationMethod, request::ToDeviceKeyVerificationRequestEventContent,
+            },
             room::message::{MessageType, RoomMessageEventContent},
         },
         room_id, user_id,
@@ -587,9 +625,13 @@ mod tests {
 
     use super::{Sas, VerificationMachine};
     use crate::{
-        Account, VerificationRequest,
+        Account, DeviceData, VerificationRequest,
         olm::PrivateCrossSigningIdentity,
-        store::{CryptoStoreWrapper, MemoryStore},
+        store::{
+            CryptoStoreWrapper, MemoryStore,
+            types::{Changes, DeviceChanges},
+        },
+        types::events::ToDeviceEvents,
         verification::{
             FlowId, VerificationStore,
             cache::VerificationCache,
@@ -608,6 +650,7 @@ mod tests {
             store,
             verifications: VerificationCache::new(),
             requests: Default::default(),
+            requests_from_unknown_devices: Default::default(),
         };
 
         (machine, bob_store)
@@ -880,6 +923,39 @@ mod tests {
         // None of the requests are cancelled
         assert!(!first_request.is_cancelled());
         assert!(!second_request.is_cancelled());
+    }
+
+    /// A request of an own device that isn't known yet is handled once the
+    /// device is.
+    #[async_test]
+    async fn test_request_from_an_unknown_own_device() {
+        let (machine, _) = verification_machine().await;
+        let new_device = Account::with_device_id(alice_id(), device_id!("NEWDEVICE"));
+        let event = ToDeviceEvents::KeyVerificationRequest(ToDeviceEvent::new(
+            alice_id().to_owned(),
+            ToDeviceKeyVerificationRequestEventContent::new(
+                new_device.device_id().to_owned(),
+                "FLOW".into(),
+                vec![VerificationMethod::SasV1],
+                MilliSecondsSinceUnixEpoch::now(),
+            ),
+        ));
+
+        machine.receive_any_event(&event).await.unwrap();
+        machine.retry_requests_from_unknown_devices().await.unwrap();
+        assert!(machine.get_request(alice_id(), "FLOW").is_none());
+
+        let changes = Changes {
+            devices: DeviceChanges {
+                new: vec![DeviceData::from_account(&new_device)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        machine.store.inner.save_changes(changes).await.unwrap();
+        machine.retry_requests_from_unknown_devices().await.unwrap();
+        let request = machine.get_request(alice_id(), "FLOW").unwrap();
+        assert!(!request.is_cancelled());
     }
 
     /// Build an in-room verification request sent by Bob and addressed to
