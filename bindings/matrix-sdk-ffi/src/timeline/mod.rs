@@ -101,7 +101,7 @@ impl Timeline {
 
 /// Builds the configuration shared by the methods sending or editing an
 /// attachment.
-fn build_attachment_config(
+pub(crate) fn build_attachment_config(
     params: UploadParameters,
     attachment: AttachmentKind,
 ) -> Result<(UploadSource, Mime, AttachmentConfig), RoomError> {
